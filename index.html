@@ -850,7 +850,7 @@ details.acordeon>.acordeon-cuerpo{padding:0 12px 10px;}
                 <hr style="margin:20px 0;border:none;border-top:1px solid var(--rojo);">
                 <h3 style="margin-bottom:12px;color:var(--rojo);">🗄️ Zona de Riesgo del Administrador</h3>
                 <button onclick="pedirReset()" class="btn btn-rojo" style="width:100%;">🗑️ Eliminar Todo (Ventas, Reportes y Historial a Cero)</button>
-                <small style="color:var(--texto-claro);font-size:.8rem;display:block;margin-top:8px;">Borra ventas, egresos e historial de jornadas; conserva el menú, el personal y los parámetros. Requiere PIN de Administrador.</small>
+                <small style="color:var(--texto-claro);font-size:.8rem;display:block;margin-top:8px;">Borra ventas, egresos, pedidos, caja y historial de jornadas (reportes y cuadres a $0.00); conserva menú, personal, stock y GID. Requiere PIN de Administrador.</small>
             </div>
         </div>
     </div>
@@ -1274,6 +1274,7 @@ function guardarEstado() {
         usuarios: usuarios,
         gid: idGlobal,
         num: numDiario,
+        resetTs: resetMarca,
         insumos: insumos,
         recetas: recetas,
         proveedores: proveedores,
@@ -1324,6 +1325,7 @@ function cargarEstado() {
             if (Array.isArray(d.usuarios) && d.usuarios.length) usuarios = d.usuarios;
             if (d.gid) idGlobal = d.gid;
             if (d.num) numDiario = d.num;
+            if (d.resetTs) resetMarca = Number(d.resetTs);
             insumos = Array.isArray(d.insumos) ? d.insumos : [];
             recetas = Array.isArray(d.recetas) ? d.recetas : [];
             proveedores = Array.isArray(d.proveedores) ? d.proveedores : [];
@@ -1352,6 +1354,12 @@ let aplicandoRemoto = false;
 let pendingUpload = false;
 let ultimoErrorSync = null;
 let dispositivoId = null;
+// Reset general: marca de tiempo que viaja a la nube para que TODOS los equipos limpien,
+// y bloqueo temporal para que el polling/listener no reviva los datos recién borrados.
+let resetMarca = 0;
+let bloqueoRemotoHasta = 0;
+function remotoBloqueado() { return Date.now() < bloqueoRemotoHasta; }
+function activarBloqueoRemoto(ms) { bloqueoRemotoHasta = Date.now() + ms; }
 function initFirebase() {
     try {
         if (typeof firebase === 'undefined' || !firebase.initializeApp) return;
@@ -1373,7 +1381,7 @@ function initFirebase() {
         }, err => { ultimoErrorSync = 'listener estado: ' + (err && err.code); console.warn('Firebase estado:', err && err.code); });
         fbDb.ref('caja-cocina/jornadas').on('value', snap => {
             const arr = snap.val();
-            if (Array.isArray(arr) && arr.length && !fbSyncing) {
+            if (Array.isArray(arr) && arr.length && !fbSyncing && !remotoBloqueado()) {
                 historialJornadas = arr;
                 try { localStorage.setItem(LS_JORNADAS, JSON.stringify(arr)); } catch(e) {}
                 renderHistorialJornadas();
@@ -1457,7 +1465,7 @@ function snapshotEstado() {
         gid: idGlobal, num: numDiario,
         ajustes: {amarillo: tiempoLimiteAmarillo, rojo: tiempoLimiteRojo, lote: loteHabilitado, empq: valorEmpaque, exentas: exentasEmpaque},
         insumos: insumos, recetas: recetas, proveedores: proveedores, clientes: clientes,
-        caja: caja, horario: horarioPrecios, impresion: ajustesImpresion, sonido: sonidoComanda, ts: Date.now()
+        caja: caja, horario: horarioPrecios, impresion: ajustesImpresion, sonido: sonidoComanda, ts: Date.now(), resetTs: resetMarca
     };
 }
 function fetchConTimeout(url, opts, ms) {
@@ -1472,6 +1480,7 @@ function fetchConTimeout(url, opts, ms) {
     ]);
 }
 async function fusionarRemotosAntesDeSubir() {
+    if (remotoBloqueado()) return;
     try {
         const res = await fetchConTimeout(FIREBASE_URL + '/caja-cocina/estado.json', {cache: 'no-store'}, 6000);
         if (!res.ok) return;
@@ -1551,7 +1560,7 @@ async function pollFirebaseEstado() {
         if (!res.ok) { ultimoErrorSync = 'poll HTTP ' + res.status; actualizarEstadoSync(false, 'Firebase HTTP ' + res.status); return; }
         const d = await res.json();
         actualizarEstadoSync(true);
-        if (d && !aplicandoRemoto) aplicarRemoto(d);
+        if (d && !aplicandoRemoto && !remotoBloqueado()) aplicarRemoto(d);
     } catch(e) { ultimoErrorSync = 'poll: ' + e.message; actualizarEstadoSync(false, 'sin conexión con Firebase: ' + e.message); }
     finally { pollBusy = false; }
 }
@@ -1651,21 +1660,34 @@ function avisarCierreRemoto() {
     });
 }
 function aplicarRemoto(d) {
+    if (remotoBloqueado()) return;
     if (aplicandoRemoto) return;
     aplicandoRemoto = true;
     try {
+        const esReset = !!(d && d.resetTs && Number(d.resetTs) > (resetMarca || 0));
+        if (esReset) {
+            resetMarca = Number(d.resetTs);
+            activarBloqueoRemoto(9000);
+            historialVentas = []; gastos = []; pedidosCocina = []; historialJornadas = [];
+            caja = null; cerradosGids.clear(); numDiario = 1;
+            try { localStorage.removeItem(LS_JORNADAS); } catch(e) {}
+        }
         const hayPedidos = Array.isArray(d.pedidos) && d.pedidos.length > 0;
         const hayVentas = Array.isArray(d.ventas) && d.ventas.length > 0;
-        if (Array.isArray(d.cerradosGids)) (d.cerradosGids || []).forEach(g => cerradosGids.add(g));
-        if (Array.isArray(d.ventas)) historialVentas = hayVentas ? mergeVentasRemotas(d.ventas, historialVentas) : [];
-        if (Array.isArray(d.gastos)) gastos = d.gastos;
-        if (Array.isArray(d.pedidos)) {
+        if (!esReset && Array.isArray(d.cerradosGids)) (d.cerradosGids || []).forEach(g => cerradosGids.add(g));
+        if (!esReset && Array.isArray(d.ventas)) historialVentas = hayVentas ? mergeVentasRemotas(d.ventas, historialVentas) : [];
+        if (!esReset && Array.isArray(d.gastos)) gastos = d.gastos;
+        if (!esReset && Array.isArray(d.pedidos)) {
             pedidosCocina = hayPedidos ? mergePedidosRemotos(d.pedidos, pedidosCocina) : [];
             purgarCola();
         }
-        historialVentas.forEach(v => { if (cerradosGids.has(v.gid) && !v.horaFin) v.horaFin = new Date().toISOString(); });
+        if (!esReset) historialVentas.forEach(v => { if (cerradosGids.has(v.gid) && !v.horaFin) v.horaFin = new Date().toISOString(); });
         try { normalizarRegistros(); } catch(e) {}
-        if (!hayPedidos && !hayVentas && (Array.isArray(d.pedidos) || Array.isArray(d.ventas))) {
+        if (esReset) {
+            numDiario = 1;
+            tachados.clear();
+            for (const k of Object.keys(despachoPorItem)) delete despachoPorItem[k];
+        } else if (!hayPedidos && !hayVentas && (Array.isArray(d.pedidos) || Array.isArray(d.ventas))) {
             numDiario = d.num || 1;
             tachados.clear();
             for (const k of Object.keys(despachoPorItem)) delete despachoPorItem[k];
@@ -1686,7 +1708,7 @@ function aplicarRemoto(d) {
         if (Array.isArray(d.recetas)) recetas = d.recetas;
         if (Array.isArray(d.proveedores)) proveedores = d.proveedores;
         if (Array.isArray(d.clientes)) clientes = d.clientes;
-        if (d.caja) caja = d.caja;
+        if (!esReset && d.caja) caja = d.caja;
         if (d.horario) horarioPrecios = Object.assign(horarioPrecios, d.horario);
         if (d.impresion) ajustesImpresion = Object.assign(ajustesImpresion, d.impresion);
         if (Array.isArray(d.categorias) && d.categorias.length) CATEGORIAS = d.categorias;
@@ -3369,6 +3391,44 @@ async function limpiarPendientesEnNube() {
     } catch(e) {}
     setTimeout(() => { supresionSubida = false; }, 1500);
 }
+// Reset GENERAL: deja la nube en cero (estado + jornadas) para que ningún dispositivo reviva datos.
+async function resetGeneralEnNube() {
+    supresionSubida = true;
+    activarBloqueoRemoto(9000);
+    resetMarca = Date.now();
+    try {
+        const base = snapshotEstado();
+        base.ventas = [];
+        base.gastos = [];
+        base.pedidos = [];
+        base.cerradosGids = [];
+        base.caja = null;
+        base.num = numDiario;
+        base.resetTs = resetMarca;
+        base.ts = Date.now();
+        const r = await fetchConTimeout(FIREBASE_URL + '/caja-cocina/estado.json', {
+            method: 'PUT',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(base)
+        }, 8000);
+        if (!r.ok) throw new Error('estado HTTP ' + r.status);
+        // Historial de jornadas: eliminar el nodo completo de la nube
+        await fetchConTimeout(FIREBASE_URL + '/caja-cocina/jornadas.json', {method: 'DELETE'}, 8000);
+        try { if (fbDb) { await fbDb.ref('caja-cocina/jornadas').set([]); } } catch(e) {}
+        try { if (fbDb) { await fbDb.ref('caja-cocina/estado').set(base); } } catch(e) {}
+    } catch(e) {
+        console.warn('resetGeneralEnNube:', e.message);
+    }
+    try { localStorage.removeItem(LS_JORNADAS); } catch(e) {}
+    try { localStorage.removeItem(LS_ESTADO); } catch(e) {}
+    guardarEstado();
+    setTimeout(async () => {
+        supresionSubida = false;
+        try { await subirFirebase(); } catch(e) {}
+        try { await pollFirebaseEstado(); } catch(e) {}
+        setTimeout(() => { try { actualizarReportes(); renderCajaPanel(); actualizarPanelCaja(); renderGastos(); } catch(e) {} }, 800);
+    }, 700);
+}
 function archivarJornada() {
     const validas = historialVentas.filter(v => v.estado !== 'anulada');
     if (validas.length === 0 && gastos.length === 0) {
@@ -3620,7 +3680,7 @@ function confirmarReset() {
         document.getElementById('pin-reset').value = '';
         return;
     }
-    if (!confirm('¿Borrar ventas, egresos e historial de jornadas? El menú, el personal, el stock y el ID global se conservan.')) {
+    if (!confirm('¿Borrar ventas, egresos, pedidos en cocina, caja y historial de jornadas? El menú, el personal, el stock y el ID global (GID) se conservan.')) {
         cerrarModalReset();
         return;
     }
@@ -3629,17 +3689,23 @@ function confirmarReset() {
     pedidosCocina = [];
     historialJornadas = [];
     numDiario = 1;
+    caja = null;
     tachados.clear();
     for (const k of Object.keys(despachoPorItem)) delete despachoPorItem[k];
     cerradosGids.clear();
     try { localStorage.removeItem(LS_JORNADAS); } catch(e) {}
-    limpiarPendientesEnNube();
-    guardarEstado();
+    try { localStorage.removeItem(LS_ESTADO); } catch(e) {}
+    normalizarRegistros();
+    resetGeneralEnNube();
     actualizarVistaCocina();
     actualizarReportes();
     renderHistorialJornadas();
+    renderCajaPanel();
+    actualizarPanelCaja();
+    renderGastos();
+    actualizarCarrito();
     cerrarModalReset();
-    alert('🗄️ Datos operativos reiniciados a cero.');
+    alert('🗄️ Datos operativos reiniciados a cero en este equipo y en la nube. Los demás equipos conectados se limpiarán solos al sincronizar.');
 }
 
 // ================= AJUSTES: MANTENIMIENTO DE MENÚ =================
@@ -3796,4 +3862,3 @@ function guardarEmpaque() {
 </script>
 
 </body>
-</html>
